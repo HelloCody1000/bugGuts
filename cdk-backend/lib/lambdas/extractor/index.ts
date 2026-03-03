@@ -17,22 +17,22 @@ export const handler = async (event: S3Event): Promise<void> => {
   });
   const { JobId } = await textract.send(textractCmd);
 
-  // 2. Broadcast that extraction has started
+  // 2. Broadcast to the CORRECT Event Bus
   const ebCmd = new PutEventsCommand({
-    Entries: [{
-      Source: 'guthealth.system',
-      DetailType: 'TextExtracted',
-      Detail: JSON.stringify({
-        jobId: JobId,
-        bucket: bucket,
-        fileName: key,
-        // For the sake of the MVP passing to the next step, we'll simulate the raw text output here.
-        rawText: "Sample extracted text from PDF..." 
-      }),
-      EventBusName: 'default'
-    }]
-  });
+  Entries: [{
+    Source: 'guthealth.system',
+    DetailType: 'TextExtracted',
+    Detail: JSON.stringify({
+      jobId: JobId,
+      bucket: bucket,
+      fileName: key,
+      rawText: "Sample extracted text from PDF..." 
+    }),
+    // FIX: Use the environment variable set in your CDK
+    EventBusName: process.env.EVENT_BUS_NAME 
+  }]
+});
 
   await eventBridge.send(ebCmd);
-  console.log(`Event broadcasted for JobId: ${JobId}`);
+  console.log(`Event broadcasted to ${process.env.EVENT_BUS_NAME} for JobId: ${JobId}`);
 };

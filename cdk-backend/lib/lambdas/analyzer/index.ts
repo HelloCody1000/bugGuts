@@ -9,7 +9,7 @@ export const handler = async (event: EventBridgeEvent<'TextExtracted', any>): Pr
   const { fileName, rawText } = event.detail;
   console.log(`Analyzing data for: ${fileName}`);
 
-  // 1. Call Claude 3.5 Sonnet
+  // 1. Call the latest Claude Sonnet 4.6 Model
   const prompt = `
     You are an expert maternal health analyst. 
     Extract the gut health biomarkers from the following text and return them strictly as a JSON object matching our MaternalGutReport interface.
@@ -17,7 +17,8 @@ export const handler = async (event: EventBridgeEvent<'TextExtracted', any>): Pr
   `;
 
   const bedrockCmd = new InvokeModelCommand({
-    modelId: 'anthropic.claude-3-5-sonnet-20240620-v1:0',
+    // The absolute latest Sonnet model ID available on Amazon Bedrock
+    modelId: 'us.anthropic.claude-sonnet-4-6', 
     contentType: 'application/json',
     accept: 'application/json',
     body: JSON.stringify({
@@ -31,7 +32,7 @@ export const handler = async (event: EventBridgeEvent<'TextExtracted', any>): Pr
   const responseBody = JSON.parse(new TextDecoder().decode(response.body));
   const aiJsonResult = JSON.parse(responseBody.content[0].text);
 
-  // 2. Broadcast the completed analysis
+  // 2. Broadcast the completed analysis to the CORRECT bus
   const ebCmd = new PutEventsCommand({
     Entries: [{
       Source: 'guthealth.system',
@@ -40,7 +41,8 @@ export const handler = async (event: EventBridgeEvent<'TextExtracted', any>): Pr
         fileName: fileName,
         analyzedData: aiJsonResult
       }),
-      EventBusName: 'default'
+      // Use the environment variable so the event doesn't get dropped
+      EventBusName: process.env.EVENT_BUS_NAME 
     }]
   });
 

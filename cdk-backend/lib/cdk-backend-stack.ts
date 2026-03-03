@@ -21,10 +21,12 @@ export class CdkBackendStack extends cdk.Stack {
     const rawReportsBucket = new s3.Bucket(this, 'MaternalGutReportsBucket', {
       encryption: s3.BucketEncryption.S3_MANAGED,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
-      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      // Retain ensures the bucket stays even if the stack is deleted, 
+      // though rollbacks might still affect it if not fully committed.
+      removalPolicy: cdk.RemovalPolicy.RETAIN, 
       cors: [{
         allowedMethods: [s3.HttpMethods.PUT, s3.HttpMethods.POST, s3.HttpMethods.GET],
-        allowedOrigins: ['*'], // Restrict to localhost/domain later
+        allowedOrigins: ['*'], 
         allowedHeaders: ['*'],
       }],
     });
@@ -53,118 +55,129 @@ export class CdkBackendStack extends cdk.Stack {
     // 3. THE MICROSERVICES (Lambda Functions)
     // ========================================================================
     const lambdaProps = {
-      runtime: lambda.Runtime.NODEJS_20_X, // AWS CDK currently defaults NodejsFunction to 20.x, which is still highly stable for this
+      runtime: lambda.Runtime.NODEJS_20_X,
       handler: 'handler',
       bundling: { minify: true, sourceMap: true },
       environment: { EVENT_BUS_NAME: eventBus.eventBusName }
     };
 
-    // A. The Extractor
     const extractorLambda = new nodejs.NodejsFunction(this, 'ExtractorLambda', {
       ...lambdaProps,
       entry: path.join(__dirname, 'lambdas/extractor/index.ts'),
       timeout: cdk.Duration.seconds(30),
     });
 
-    // B. The Analyzer (The AI Brain)
     const analyzerLambda = new nodejs.NodejsFunction(this, 'AnalyzerLambda', {
       ...lambdaProps,
       entry: path.join(__dirname, 'lambdas/analyzer/index.ts'),
-      timeout: cdk.Duration.seconds(60), // LLMs take time
+      timeout: cdk.Duration.seconds(60),
     });
 
-    // C. The Writer
     const writerLambda = new nodejs.NodejsFunction(this, 'WriterLambda', {
       ...lambdaProps,
       entry: path.join(__dirname, 'lambdas/writer/index.ts'),
-      environment: { TABLE_NAME: consultationTable.tableName }
+      environment: { 
+        ...lambdaProps.environment,
+        TABLE_NAME: consultationTable.tableName 
+      }
     });
 
-    // D. The Feedback Handler
     const feedbackLambda = new nodejs.NodejsFunction(this, 'FeedbackLambda', {
       ...lambdaProps,
       entry: path.join(__dirname, 'lambdas/feedback/index.ts'),
-      environment: { FEEDBACK_TABLE_NAME: feedbackTable.tableName }
+      environment: { 
+        ...lambdaProps.environment,
+        FEEDBACK_TABLE_NAME: feedbackTable.tableName 
+      }
+    });
+
+    const uploadLambda = new nodejs.NodejsFunction(this, 'UploadLambda', {
+      ...lambdaProps,
+      entry: path.join(__dirname, 'lambdas/upload/index.ts'),
+      environment: { 
+        ...lambdaProps.environment,
+        BUCKET_NAME: rawReportsBucket.bucketName 
+      }
     });
 
     // ========================================================================
-    // 4. TRIGGERS & PERMISSIONS (The "IAM & Routing" layer)
+    // 4. API GATEWAY
     // ========================================================================
-    
-    // Extractor Permissions & Triggers
+    const api = new apigateway.RestApi(this, 'GutHealthApi', {
+      restApiName: 'Gut Health Consultancy API',
+      defaultCorsPreflightOptions: {
+        allowOrigins: apigateway.Cors.ALL_ORIGINS,
+        allowMethods: apigateway.Cors.ALL_METHODS,
+        allowHeaders: ['Content-Type', 'Authorization'],
+      },
+    });
+
+    const uploadResource = api.root.addResource('upload');
+    uploadResource.addMethod('GET', new apigateway.LambdaIntegration(uploadLambda));
+
+    const feedbackResource = api.root.addResource('feedback');
+    feedbackResource.addMethod('POST', new apigateway.LambdaIntegration(feedbackLambda));
+
+    // ========================================================================
+    // 5. TRIGGERS & PERMISSIONS
+    // ========================================================================
+
+    // A. Extractor Permissions & Trigger
     rawReportsBucket.grantRead(extractorLambda);
     eventBus.grantPutEventsTo(extractorLambda);
     extractorLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['textract:StartDocumentTextDetection', 'textract:GetDocumentTextDetection'],
-      resources: ['*'], // Textract doesn't use ARNs for standard operations
+      effect: iam.Effect.ALLOW,
+      actions: [
+        'textract:AnalyzeDocument',
+        'textract:DetectDocumentText',
+        'textract:GetDocumentAnalysis',
+        'textract:GetDocumentTextDetection',
+        'textract:StartDocumentAnalysis',
+        'textract:StartDocumentTextDetection'
+      ],
+      resources: ['*'],
     }));
-    // Trigger Extractor on S3 Upload
-    rawReportsBucket.addEventNotification(s3.EventType.OBJECT_CREATED, new s3n.LambdaDestination(extractorLambda));
 
-    // Analyzer Permissions & Triggers
+    // FIXED: Only ONE notification configuration per event type
+    rawReportsBucket.addEventNotification(
+      s3.EventType.OBJECT_CREATED, 
+      new s3n.LambdaDestination(extractorLambda)
+    );
+
+    // B. Analyzer Permissions & Trigger
     eventBus.grantPutEventsTo(analyzerLambda);
+// Replace your current analyzerLambda.addToRolePolicy block with this:
     analyzerLambda.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
       actions: ['bedrock:InvokeModel'],
-      resources: ['arn:aws:bedrock:*::foundation-model/anthropic.claude-3-5-sonnet-20240620-v1:0'],
+      resources: [
+        'arn:aws:bedrock:*::foundation-model/*',
+        // The exact ARN pulled directly from your error log
+        'arn:aws:bedrock:us-east-1:628677376833:inference-profile/us.anthropic.claude-sonnet-4-6'
+      ],
     }));
-    // Trigger Analyzer when Extractor finishes
     new events.Rule(this, 'TextExtractedRule', {
       eventBus,
       eventPattern: { source: ['guthealth.system'], detailType: ['TextExtracted'] },
       targets: [new targets.LambdaFunction(analyzerLambda)],
     });
 
-    // Writer Permissions & Triggers
+    // C. Writer Permissions & Trigger
     consultationTable.grantWriteData(writerLambda);
-    // Trigger Writer when Analyzer finishes
     new events.Rule(this, 'AnalysisCompleteRule', {
       eventBus,
       eventPattern: { source: ['guthealth.system'], detailType: ['AnalysisComplete'] },
       targets: [new targets.LambdaFunction(writerLambda)],
     });
 
-    // Feedback Permissions
+    // D. Additional Resource Grants
+    rawReportsBucket.grantPut(uploadLambda);
     feedbackTable.grantWriteData(feedbackLambda);
 
     // ========================================================================
-    // 4.5 API GATEWAY & THE UPLOAD LAMBDA
+    // 6. OUTPUTS
     // ========================================================================
-    
-    // Create the Upload Lambda
-    const uploadLambda = new nodejs.NodejsFunction(this, 'UploadLambda', {
-      ...lambdaProps,
-      entry: path.join(__dirname, 'lambdas/upload/index.ts'),
-      environment: { BUCKET_NAME: rawReportsBucket.bucketName }
-    });
-
-    // Grant the Upload Lambda permission to generate URLs for the S3 bucket
-    rawReportsBucket.grantPut(uploadLambda);
-
-    // Create the REST API
-    const api = new apigateway.RestApi(this, 'GutHealthApi', {
-      restApiName: 'Gut Health Consultancy API',
-      description: 'Handles requests from the React Dashboard.',
-      defaultCorsPreflightOptions: {
-        allowOrigins: apigateway.Cors.ALL_ORIGINS, // Update for production
-        allowMethods: apigateway.Cors.ALL_METHODS,
-        allowHeaders: ['Content-Type', 'Authorization'],
-      },
-    });
-
-    // Wire up: GET /upload -> uploadLambda
-    const uploadResource = api.root.addResource('upload');
-    uploadResource.addMethod('GET', new apigateway.LambdaIntegration(uploadLambda));
-
-    // Wire up: POST /feedback -> feedbackLambda
-    const feedbackResource = api.root.addResource('feedback');
-    feedbackResource.addMethod('POST', new apigateway.LambdaIntegration(feedbackLambda));
-    
-    // Add the API URL to our outputs so we can easily copy it to React
     new cdk.CfnOutput(this, 'ApiEndpoint', { value: api.url });
-
-    // ========================================================================
-    // 5. OUTPUTS
-    // ========================================================================
     new cdk.CfnOutput(this, 'ReportsBucketName', { value: rawReportsBucket.bucketName });
     new cdk.CfnOutput(this, 'ConsultationTableName', { value: consultationTable.tableName });
   }
