@@ -1,0 +1,23 @@
+# Node dependencies
+node_modules/
+npm-debug.log
+yarn-error.log
+
+# AWS CDK output
+cdk.out/
+.cdk.staging/
+
+# React / Vite build output
+dist/
+build/
+
+# Environment variables (CRITICAL SECURITY)
+.env
+.env.local
+.env.*.local
+
+# IDEs and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
